@@ -15,7 +15,7 @@ jobs:
       - name: Build debug APK
         working-directory: samples/CameraAccessAndroid
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --stacktrace
