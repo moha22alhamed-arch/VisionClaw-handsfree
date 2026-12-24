@@ -27,7 +27,6 @@ import com.meta.wearable.dat.core.types.DeviceIdentifier
 import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.meta.wearable.dat.core.types.RegistrationState
-import com.meta.wearable.dat.mockdevice.MockDeviceKit
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -60,7 +59,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
     // Monitor device selector for active device
     deviceSelectorJob =
         viewModelScope.launch {
-          deviceSelector.activeDevice(Wearables.devices).collect { device ->
+          deviceSelector.activeDeviceFlow().collect { device ->
             _uiState.update { it.copy(hasActiveDevice = device != null) }
           }
         }
@@ -70,7 +69,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
       Wearables.registrationState.collect { value ->
         val previousState = _uiState.value.registrationState
         val showGettingStartedSheet =
-            value is RegistrationState.Registered && previousState is RegistrationState.Registering
+            value == RegistrationState.REGISTERED && previousState == RegistrationState.REGISTERING
         _uiState.update {
           it.copy(registrationState = value, isGettingStartedSheetVisible = showGettingStartedSheet)
         }
@@ -79,9 +78,8 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
     // This automatically updates when devices are discovered, connected, or disconnected
     viewModelScope.launch {
       Wearables.devices.collect { value ->
-        val hasMockDevices = MockDeviceKit.getInstance(getApplication()).pairedDevices.isNotEmpty()
         _uiState.update {
-          it.copy(devices = value.toList().toImmutableList(), hasMockDevices = hasMockDevices)
+          it.copy(devices = value.toList().toImmutableList())
         }
         // Monitor device metadata for compatibility issues
         monitorDeviceCompatibility(value)

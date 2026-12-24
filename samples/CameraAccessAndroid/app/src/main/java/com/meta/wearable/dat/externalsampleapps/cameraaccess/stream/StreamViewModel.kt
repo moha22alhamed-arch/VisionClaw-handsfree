@@ -24,15 +24,18 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.meta.wearable.dat.camera.StreamSession
-import com.meta.wearable.dat.camera.startStreamSession
+import com.meta.wearable.dat.camera.Camera
+import com.meta.wearable.dat.camera.Stream
+import com.meta.wearable.dat.camera.addCamera
 import com.meta.wearable.dat.camera.types.PhotoData
 import com.meta.wearable.dat.camera.types.StreamConfiguration
-import com.meta.wearable.dat.camera.types.StreamSessionState
+import com.meta.wearable.dat.camera.types.StreamState
 import com.meta.wearable.dat.camera.types.VideoFrame
 import com.meta.wearable.dat.camera.types.VideoQuality
 import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.selectors.DeviceSelector
+import com.meta.wearable.dat.core.session.DeviceSession
+import com.meta.wearable.dat.core.session.DeviceSessionState
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.gemini.GeminiSessionViewModel
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.phone.PhoneCameraManager
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.WearablesViewModel
@@ -43,6 +46,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,7 +64,9 @@ class StreamViewModel(
   }
 
   private val deviceSelector: DeviceSelector = wearablesViewModel.deviceSelector
-  private var streamSession: StreamSession? = null
+  private var session: DeviceSession? = null
+  private var camera: Camera? = null
+  private var stream: Stream? = null
 
   private val _uiState = MutableStateFlow(INITIAL_STATE)
   val uiState: StateFlow<StreamUiState> = _uiState.asStateFlow()
@@ -79,28 +85,81 @@ class StreamViewModel(
 
     // Start foreground service to keep streaming alive in background / screen locked
     StreamingService.start(getApplication())
+    _uiState.update {
+      it.copy(streamingMode = StreamingMode.GLASSES, streamSessionState = StreamState.STARTING)
+    }
 
-    val streamSession =
-        Wearables.startStreamSession(
-                getApplication(),
-                deviceSelector,
-                StreamConfiguration(videoQuality = VideoQuality.MEDIUM, 24),
-            )
-            .also { streamSession = it }
-    _uiState.update { it.copy(streamingMode = StreamingMode.GLASSES) }
-    videoJob = viewModelScope.launch { streamSession.videoStream.collect { handleVideoFrame(it) } }
-    stateJob =
-        viewModelScope.launch {
-          streamSession.state.collect { currentState ->
-            val prevState = _uiState.value.streamSessionState
-            _uiState.update { it.copy(streamSessionState = currentState) }
-
-            // navigate back when state transitioned to STOPPED
-            if (currentState != prevState && currentState == StreamSessionState.STOPPED) {
+    // DAT 1.2.0: create a DeviceSession, start it, then add a camera stream to it.
+    Wearables.createSession(deviceSelector)
+        .onSuccess { created ->
+          session = created
+          created.start()
+          viewModelScope.launch {
+            val sessionState =
+                created.state.first {
+                  it == DeviceSessionState.STARTED || it == DeviceSessionState.STOPPED
+                }
+            if (sessionState == DeviceSessionState.STARTED && session === created) {
+              beginCameraStream(created)
+            } else if (session === created) {
+              Log.e(TAG, "Device session stopped before streaming")
               stopStream()
               wearablesViewModel.navigateToDeviceSelection()
             }
           }
+        }
+        .onFailure { error, _ ->
+          Log.e(TAG, "Failed to create device session: ${error.description}")
+          wearablesViewModel.setRecentError(error.description)
+          stopStream()
+          wearablesViewModel.navigateToDeviceSelection()
+        }
+  }
+
+  private fun beginCameraStream(currentSession: DeviceSession) {
+    currentSession
+        .addCamera(
+            StreamConfiguration(
+                videoQuality = VideoQuality.MEDIUM,
+                frameRate = 24,
+                // Uncompressed I420 frames, as handleVideoFrame expects.
+                compressVideo = false,
+            ),
+        )
+        .onSuccess { addedCamera ->
+          camera = addedCamera
+          val addedStream = addedCamera.stream
+          stream = addedStream
+          videoJob = viewModelScope.launch { addedStream.videoStream.collect { handleVideoFrame(it) } }
+          stateJob =
+              viewModelScope.launch {
+                // state replays its current value (STOPPED) on subscribe, before start().
+                var hasBeenActive = false
+                addedStream.state.collect { currentState ->
+                  _uiState.update { it.copy(streamSessionState = currentState) }
+                  val isTerminal =
+                      currentState == StreamState.STOPPED || currentState == StreamState.CLOSED
+                  if (!isTerminal) {
+                    hasBeenActive = true
+                  } else if (hasBeenActive) {
+                    // navigate back when the stream ended (e.g. glasses disconnected)
+                    stopStream()
+                    wearablesViewModel.navigateToDeviceSelection()
+                  }
+                }
+              }
+          addedStream.start().onFailure { error, _ ->
+            Log.e(TAG, "Failed to start stream: ${error.description}")
+            wearablesViewModel.setRecentError(error.description)
+            stopStream()
+            wearablesViewModel.navigateToDeviceSelection()
+          }
+        }
+        .onFailure { error, _ ->
+          Log.e(TAG, "Failed to add camera: ${error.description}")
+          wearablesViewModel.setRecentError(error.description)
+          stopStream()
+          wearablesViewModel.navigateToDeviceSelection()
         }
   }
 
@@ -119,7 +178,7 @@ class StreamViewModel(
     _uiState.update {
       it.copy(
         streamingMode = StreamingMode.PHONE,
-        streamSessionState = StreamSessionState.STREAMING,
+        streamSessionState = StreamState.STREAMING,
       )
     }
     manager.start(lifecycleOwner)
@@ -134,8 +193,11 @@ class StreamViewModel(
     videoJob = null
     stateJob?.cancel()
     stateJob = null
-    streamSession?.close()
-    streamSession = null
+    camera?.close()
+    camera = null
+    stream = null
+    session?.stop()
+    session = null
     phoneCameraManager?.stop()
     phoneCameraManager = null
     _uiState.update { INITIAL_STATE }
@@ -147,7 +209,7 @@ class StreamViewModel(
       return
     }
 
-    if (uiState.value.streamSessionState == StreamSessionState.STREAMING) {
+    if (uiState.value.streamSessionState == StreamState.STREAMING) {
       // Phone mode: capture current video frame as photo
       if (uiState.value.streamingMode == StreamingMode.PHONE) {
         uiState.value.videoFrame?.let { frame ->
@@ -160,7 +222,7 @@ class StreamViewModel(
       _uiState.update { it.copy(isCapturing = true) }
 
       viewModelScope.launch {
-        streamSession
+        stream
             ?.capturePhoto()
             ?.onSuccess { photoData ->
               Log.d(TAG, "Photo capture successful")
@@ -214,6 +276,7 @@ class StreamViewModel(
   }
 
   private fun handleVideoFrame(videoFrame: VideoFrame) {
+    if (videoFrame.isCompressed) return
     // VideoFrame contains raw I420 video data in a ByteBuffer
     val buffer = videoFrame.buffer
     val dataSize = buffer.remaining()
