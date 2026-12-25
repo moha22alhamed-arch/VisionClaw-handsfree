@@ -14,6 +14,7 @@ import android.Manifest.permission.CAMERA
 import android.Manifest.permission.INTERNET
 import android.Manifest.permission.RECORD_AUDIO
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -72,11 +73,16 @@ class MainActivity : ComponentActivity() {
 
     // First, ensure the app has necessary Android permissions
     checkPermissions {
-      // Initialize the DAT SDK once the permissions are granted
-      Wearables.initialize(this)
+      try {
+        // Initialize the DAT SDK once the permissions are granted
+        Wearables.initialize(this)
 
-      // Start observing Wearables state after SDK is initialized
-      viewModel.startMonitoring()
+        // Start observing Wearables state after SDK is initialized
+        viewModel.startMonitoring()
+      } catch (e: Exception) {
+        Log.e("MainActivity", "Wearables initialization failed", e)
+        viewModel.setRecentError("Wearables initialization failed: ${e.message}")
+      }
     }
 
     setContent {
